@@ -8,15 +8,15 @@ counter example.
 
 ## What it does
 
-| Job | Every push and pull request | Run by hand with *deploy* ticked |
-|---|---|---|
-| **Code analysis and testing** | Format check, `flutter analyze`, `flutter test` | Same |
-| **Android** | Builds an app bundle (AAB) | Also uploads it to Google Play's internal track |
-| **iOS** | Builds the app; a signed IPA if the secrets are set | Also uploads it to TestFlight |
-| **Web** | Builds the site | Same |
+| Job | Every push and pull request | Run by hand | Run by hand with *deploy* ticked |
+|---|---|---|---|
+| **Code analysis and testing** | Format check, `flutter analyze`, `flutter test` | Same | Same |
+| **Android** | Builds an app bundle (AAB) with the debug key | Signs it with your key | Also uploads it to Google Play's internal track |
+| **iOS** | Builds the app without signing | Builds a signed IPA | Also uploads it to TestFlight |
+| **Web** | Builds the site | Same | Same |
 
-The builds are kept as artifacts on the run's page. **It works without any secrets**: Android is then signed with the debug key
-and iOS is not signed, which is enough to know that the app builds.
+The builds are kept as artifacts on the run's page. **It works without any secrets**: a run by hand then does the same as a push.
+Pull requests never use the signing keys.
 
 ## Use it in your own app
 
@@ -36,8 +36,10 @@ and iOS is not signed, which is enough to know that the app builds.
 | `KEY_PROPERTIES_FILE` | The four lines below, with your values |
 | `ANDROID_SERVICE_ACCOUNT_JSON` | Only to upload: the JSON key of a [service account](https://docs.fastlane.tools/actions/supply/#setup) that may release your app |
 
+The workflow saves the key as `android/key.jks`; the path is relative to `android/app`.
+
 ```properties
-storeFile=key.jks
+storeFile=../key.jks
 storePassword=...
 keyAlias=upload
 keyPassword=...

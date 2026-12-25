@@ -1,7 +1,8 @@
 name: Flutter CI + CD
 
-# Every push and pull request is checked and built for all three platforms.
-# Run it by hand (Actions > Flutter CI + CD > Run workflow) to also upload to Google Play and TestFlight.
+# Every push and pull request is checked and built for all three platforms, without touching the signing keys.
+# Run it by hand (Actions > Flutter CI + CD > Run workflow) for signed builds, and tick "deploy" to also upload them to
+# Google Play and TestFlight.
 on:
   push:
     branches: [main]
@@ -58,8 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Secrets can't be read in an `if`, so this says whether they are set.
-      HAS_SIGNING: ${{ secrets.KEYSTORE_FILE_BASE64 != '' && secrets.KEY_PROPERTIES_FILE != '' }}
+      # Secrets can't be read in an `if`, so this says whether to sign: started by hand, and the secrets are set.
+      SIGN: ${{ github.event_name == 'workflow_dispatch' && secrets.KEYSTORE_FILE_BASE64 != '' && secrets.KEY_PROPERTIES_FILE != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -78,7 +79,7 @@ jobs:
           cache: true
 
       - name: Prepare key.jks and key.properties
-        if: env.HAS_SIGNING == 'true'
+        if: env.SIGN == 'true'
         working-directory: android
         env:
           KEYSTORE_FILE_BASE64: ${{ secrets.KEYSTORE_FILE_BASE64 }}
@@ -87,7 +88,7 @@ jobs:
           echo "$KEYSTORE_FILE_BASE64" | base64 --decode > key.jks
           echo "$KEY_PROPERTIES_FILE" > key.properties
 
-      # Without the signing secrets this is signed with the debug key: fine for a check, refused by Google Play.
+      # Without key.properties this is signed with the debug key: fine for a check, refused by Google Play.
       - name: Build AAB
         run: flutter build appbundle --release
 
@@ -103,7 +104,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload to Google Play
-        if: inputs.deploy && env.HAS_SIGNING == 'true'
+        if: inputs.deploy && env.SIGN == 'true'
         env:
           SUPPLY_JSON_KEY_DATA: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
         run: |
@@ -120,7 +121,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     env:
-      HAS_SIGNING: ${{ secrets.FS_P12_FILE != '' && secrets.FS_PROV_FILE != '' }}
+      SIGN: ${{ github.event_name == 'workflow_dispatch' && secrets.FS_P12_FILE != '' && secrets.FS_PROV_FILE != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -132,11 +133,11 @@ jobs:
           cache: true
 
       - name: Build without signing
-        if: env.HAS_SIGNING != 'true'
+        if: env.SIGN != 'true'
         run: flutter build ios --release --no-codesign
 
       - name: Prepare code signing
-        if: env.HAS_SIGNING == 'true'
+        if: env.SIGN == 'true'
         env:
           FS_KEYCHAIN_PASS: ${{ secrets.FS_KEYCHAIN_PASS }}
           FS_P12_FILE: ${{ secrets.FS_P12_FILE }}
@@ -163,11 +164,11 @@ jobs:
           rm "$RUNNER_TEMP/cert.p12"
 
       - name: Build IPA
-        if: env.HAS_SIGNING == 'true'
+        if: env.SIGN == 'true'
         run: flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
 
       - name: Upload IPA artifact
-        if: env.HAS_SIGNING == 'true'
+        if: env.SIGN == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: release-ipa
@@ -175,7 +176,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload to TestFlight
-        if: inputs.deploy && env.HAS_SIGNING == 'true'
+        if: inputs.deploy && env.SIGN == 'true'
         env:
           IOS_API_ISSUER_ID: ${{ secrets.IOS_API_ISSUER_ID }}
           IOS_API_KEY_ID: ${{ secrets.IOS_API_KEY_ID }}
@@ -189,7 +190,7 @@ jobs:
             --api-key "$IOS_API_KEY_ID" --api-issuer "$IOS_API_ISSUER_ID"
 
       - name: Remove signing files
-        if: always() && env.HAS_SIGNING == 'true'
+        if: always() && env.SIGN == 'true'
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
           rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision" \
