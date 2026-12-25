@@ -1,214 +1,222 @@
 name: Flutter CI + CD
 
-# This workflow is triggered on pushes to the repository.
+# Every push and pull request is checked and built for all three platforms, without touching the signing keys.
+# Run it by hand (Actions > Flutter CI + CD > Run workflow) for signed builds, and tick "deploy" to also upload them to
+# Google Play and TestFlight.
 on:
-  # push: 
-  #   branches: [ main ] # This will trigger the workflow on every push to the main branch
-  # pull_request:
-  #   branches: [ main ] # Add this trigger to run this workflow on PR's to the main branch
-  workflow_dispatch: # to manually run this workflow
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Upload to Google Play (internal track) and TestFlight'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A new push to the same branch cancels the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  FLUTTER_CHANNEL: 'stable' # 'stable', 'beta', or 'master', default to: 'stable'
-  FLUTTER_VERSION: '3.3.10'
-  XCODE_VERSION: '14.2'
-  PATH_TO_AAB: 'build/app/outputs/bundle/release/app-release.aab'
+  FLUTTER_VERSION: '3.50.4'
   ANDROID_PACKAGE_NAME: 'com.daniilshumko.woeios'
-  PATH_TO_IPA: 'build/ios/ipa/flutter_github_actions_basics.ipa'
 
 jobs:
   code-analysis-and-testing:
-    if: false
     name: Code analysis and testing
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: ${{ env.FLUTTER_CHANNEL }}
-        # flutter-version: ${{ env.FLUTTER_VERSION }} # you can also specify exact version of flutter
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
 
-    - name: Get pub dependencies
-      run: flutter pub get
+      - name: Get pub dependencies
+        run: flutter pub get
 
-    - name: Flutter analyze
-      run: flutter analyze
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed lib test
 
-    - name: Flutter test
-      run: flutter test
+      - name: Flutter analyze
+        run: flutter analyze
 
+      - name: Flutter test
+        run: flutter test
 
   android:
-    if: false
     name: Android CI/CD
     needs: code-analysis-and-testing
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Secrets can't be read in an `if`, so this says whether to sign: started by hand, and the secrets are set.
+      SIGN: ${{ github.event_name == 'workflow_dispatch' && secrets.KEYSTORE_FILE_BASE64 != '' && secrets.KEY_PROPERTIES_FILE != '' }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
-    
-    - name: Prepare key.jks & key.properties files
-      env:
-        KEYSTORE_FILE_BASE64: ${{ secrets.KEYSTORE_FILE_BASE64 }}
-        KEY_PROPERTIES_FILE: ${{ secrets.KEY_PROPERTIES_FILE }}
-      run: |
-        echo "Convert key base64 string to a file"
-        echo "$KEYSTORE_FILE_BASE64" >> key.jks.base64
-        base64 --decode key.jks.base64 > key.jks
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-        echo "Convert key.properties secret string to a file"
-        echo "$KEY_PROPERTIES_FILE" >> key.properties
-      working-directory: 'android/'
-     
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: ${{ env.FLUTTER_CHANNEL }}
-        # flutter-version: ${{ env.FLUTTER_VERSION }} # you can also specify exact version of flutter
-    
-    - name: Flutter doctor
-      run: flutter doctor # this is an optional step and can be removed
-    
-    - name: Build AAB
-      run: |
-        flutter build appbundle --release
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
 
-        echo "Removing signing files for extra security"
-        rm android/key.*
-    
-    - name: Upload AAB artifact
-      uses: actions/upload-artifact@v3
-      with:
-        name: release-aab
-        path: ${{ env.PATH_TO_AAB }}
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
 
-    - name: Upload to Play Store
-      run: |
-        fastlane supply --aab ${{ env.PATH_TO_AAB }} --json_key_data '${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}' --package_name '${{ env.ANDROID_PACKAGE_NAME }}' --track 'internal'
+      - name: Prepare key.jks and key.properties
+        if: env.SIGN == 'true'
+        working-directory: android
+        env:
+          KEYSTORE_FILE_BASE64: ${{ secrets.KEYSTORE_FILE_BASE64 }}
+          KEY_PROPERTIES_FILE: ${{ secrets.KEY_PROPERTIES_FILE }}
+        run: |
+          echo "$KEYSTORE_FILE_BASE64" | base64 --decode > key.jks
+          echo "$KEY_PROPERTIES_FILE" > key.properties
 
+      # Without key.properties this is signed with the debug key: fine for a check, refused by Google Play.
+      - name: Build AAB
+        run: flutter build appbundle --release
+
+      - name: Remove signing files
+        if: always()
+        run: rm -f android/key.jks android/key.properties
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-aab
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+      - name: Upload to Google Play
+        if: inputs.deploy && env.SIGN == 'true'
+        env:
+          SUPPLY_JSON_KEY_DATA: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
+        run: |
+          sudo gem install fastlane --no-document
+          fastlane supply \
+            --aab build/app/outputs/bundle/release/app-release.aab \
+            --package_name "$ANDROID_PACKAGE_NAME" \
+            --track internal
 
   ios:
     name: iOS CI/CD
-    # needs: code-analysis-and-testing
-    runs-on: macos-12
-    timeout-minutes: 30
-    steps:  
-    - name: Checkout repository
-      uses: actions/checkout@v3
-    
-    - name: Set up Xcode ${{ env.XCODE_VERSION }}
-      uses: maxim-lobanov/setup-xcode@v1
-      with:
-        xcode-version: ${{ env.XCODE_VERSION }}
+    needs: code-analysis-and-testing
+    # Apple only accepts uploads built with a recent Xcode, so move this up when a new image comes out.
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      SIGN: ${{ github.event_name == 'workflow_dispatch' && secrets.FS_P12_FILE != '' && secrets.FS_PROV_FILE != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-    - name: Prepare code signing
-      env:
-        FS_KEYCHAIN_PASS: ${{ secrets.FS_KEYCHAIN_PASS }}
-        FS_P12_FILE: ${{ secrets.FS_P12_FILE }}
-        FS_P12_PASS: ${{ secrets.FS_P12_PASS }}
-        FS_PROV_FILE: ${{ secrets.FS_PROV_FILE }}
-      run: |
-        echo "Convert base64 strings to files"
-        echo "$FS_PROV_FILE" >> prov.temp.txt
-        echo "$FS_P12_FILE ">> cert.temp.txt
-        base64 --decode prov.temp.txt > prov.temp.mobileprovision
-        base64 --decode cert.temp.txt > cert.temp.p12
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
 
-        echo "Copy provisioning file to the correct locations"
-        mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-        cp prov.temp.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/prov.mobileprovision
+      - name: Build without signing
+        if: env.SIGN != 'true'
+        run: flutter build ios --release --no-codesign
 
-        echo "Create a new keychain & import p12 certificate"
-        security create-keychain -p "$FS_KEYCHAIN_PASS" build.keychain
-        security import cert.temp.p12 -t agg -k ~/Library/Keychains/build.keychain -P "$FS_P12_PASS" -A
+      - name: Prepare code signing
+        if: env.SIGN == 'true'
+        env:
+          FS_KEYCHAIN_PASS: ${{ secrets.FS_KEYCHAIN_PASS }}
+          FS_P12_FILE: ${{ secrets.FS_P12_FILE }}
+          FS_P12_PASS: ${{ secrets.FS_P12_PASS }}
+          FS_PROV_FILE: ${{ secrets.FS_PROV_FILE }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
 
-        echo "Set new keychain as a default"
-        security list-keychains -s ~/Library/Keychains/build.keychain
-        security default-keychain -s ~/Library/Keychains/build.keychain
-        security unlock-keychain -p "$FS_KEYCHAIN_PASS" ~/Library/Keychains/build.keychain
-        security set-key-partition-list -S apple-tool:,apple: -s -k "$FS_KEYCHAIN_PASS" ~/Library/Keychains/build.keychain
+          # Xcode 16 and later look for profiles in the second folder.
+          for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" \
+                     "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            echo "$FS_PROV_FILE" | base64 --decode > "$dir/ci.mobileprovision"
+          done
 
-        echo "Clean up temp files"
-        rm *.temp.*
+          echo "$FS_P12_FILE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$FS_KEYCHAIN_PASS" "$KEYCHAIN"
+          # Keep it unlocked for an hour: the default is 5 minutes, and a locked keychain hangs the build.
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$FS_KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$FS_P12_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$FS_KEYCHAIN_PASS" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm "$RUNNER_TEMP/cert.p12"
 
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: ${{ env.FLUTTER_CHANNEL }}
-        # flutter-version: ${{ env.FLUTTER_VERSION }} # you can also specify exact version of flutter
-    
-    - name: Flutter doctor
-      run: flutter doctor # this is an optional step and can be removed
+      - name: Build IPA
+        if: env.SIGN == 'true'
+        run: flutter build ipa --release --export-options-plist=ios/ExportOptions.plist
 
-    - name: Build IPA
-      env:
-        FS_KEYCHAIN_PASS: ${{ secrets.FS_KEYCHAIN_PASS }}
-      run: |
-        echo "Unlocking keychain"
-        security unlock-keychain -p "$FS_KEYCHAIN_PASS" ~/Library/Keychains/build.keychain
+      - name: Upload IPA artifact
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-ipa
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
 
-        # Important, just in case the build takes longer than the default 300s timeout
-        # Otherwise the build will freeze at signing the frameworks if the keychain is locked
-        echo "Increasing keychain auto lock timeout"
-        security set-keychain-settings -lut 1800 ~/Library/Keychains/build.keychain
+      - name: Upload to TestFlight
+        if: inputs.deploy && env.SIGN == 'true'
+        env:
+          IOS_API_ISSUER_ID: ${{ secrets.IOS_API_ISSUER_ID }}
+          IOS_API_KEY_ID: ${{ secrets.IOS_API_KEY_ID }}
+          IOS_API_KEY: ${{ secrets.IOS_API_KEY }}
+        run: |
+          KEYS="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$KEYS"
+          trap 'rm -rf "$KEYS"' EXIT
+          echo "$IOS_API_KEY" > "$KEYS/AuthKey_$IOS_API_KEY_ID.p8"
+          xcrun altool --upload-app -f build/ios/ipa/*.ipa \
+            --api-key "$IOS_API_KEY_ID" --api-issuer "$IOS_API_ISSUER_ID"
 
-        flutter build ipa --release
-
-        echo "Locking keychain"
-        security lock-keychain ~/Library/Keychains/build.keychain
-
-    - name: Upload IPA artifact
-      uses: actions/upload-artifact@v3
-      with:
-        name: release-ipa
-        path: ${{ env.PATH_TO_IPA }}
-
-    - name: Publishing app to TestFlight
-      env:
-        IOS_API_ISSUER_ID: ${{ secrets.IOS_API_ISSUER_ID }}
-        IOS_API_KEY_ID: ${{ secrets.IOS_API_KEY_ID }}
-        IOS_API_KEY: ${{ secrets.IOS_API_KEY }}
-        PATH_TO_IPA: ${{ env.PATH_TO_IPA }}
-      run: |
-        echo "Setup private key"
-        mkdir ~/.appstoreconnect/private_keys/
-        echo "$IOS_API_KEY" >> "~/.appstoreconnect/private_keys/AuthKey_${{ env.IOS_API_KEY_ID }}.p8"
-        
-        echo "Upload to TestFlight"
-        xcrun altool --upload-app -t ios -f $PATH_TO_IPA --apiKey "$IOS_API_KEY_ID" --apiIssuer "$IOS_API_ISSUER_ID"
-
-        echo "Clean up"
-        rm -rf ~/.appstoreconnect/private_keys/
+      - name: Remove signing files
+        if: always() && env.SIGN == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision" \
+                "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/ci.mobileprovision"
 
   web:
-    if: false
     name: Web CI/CD
     needs: code-analysis-and-testing
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-    - name: Set up Flutter
-      uses: subosito/flutter-action@v2
-      with:
-        channel: ${{ env.FLUTTER_CHANNEL }}
-        # flutter-version: ${{ env.FLUTTER_VERSION }} # you can also specify exact version of flutter
-    
-    - name: Flutter doctor
-      run: flutter doctor # this is an optional step and can be removed
-    
-    - name: Build web
-      run: flutter build web --release
-    
-    - name: Upload web artifact 
-      uses: actions/upload-artifact@v3
-      with:
-        name: release-web
-        path: build/web/
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Build web
+        run: flutter build web --release
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-web
+          path: build/web/
+          if-no-files-found: error
